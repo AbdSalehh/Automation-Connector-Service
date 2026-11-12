@@ -34,7 +34,9 @@ export const handleListStories = async (request, response) => {
     return;
   }
 
-  const stories = await listStories(sessionId);
+  const stories = await listStories(sessionId, {
+    selfName: getSessionStatus(sessionId)?.name || "",
+  });
 
   return sendSuccess(response, {
     message: "Daftar story berhasil diambil",

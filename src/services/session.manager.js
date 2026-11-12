@@ -6,6 +6,7 @@ import {
   fetchLatestBaileysVersion,
   downloadMediaMessage,
   normalizeMessageContent,
+  getAllBinaryNodeChildren,
 } from "@whiskeysockets/baileys";
 import QRCode from "qrcode";
 import fs from "fs";
@@ -37,6 +38,7 @@ import {
   resolveContactNames,
   messageExists,
   registerJidAlias,
+  removeJidAliases,
   resolveStoredCanonicalJid,
   updateConversationName,
   upsertContactNames,
@@ -603,9 +605,17 @@ const createIncomingMessageHandler = (sessionId) => {
        * `pushName` (username) hanya sebagai cadangan. Nama final tetap
        * diselesaikan ulang saat story dibaca.
        */
-      const contactNames = await resolveContactNames(sessionId, [senderJid]);
-      const senderName =
-        contactNames.get(senderJid) || incomingMessage.pushName || "";
+      const isOwnStory = Boolean(incomingMessage.key.fromMe);
+      const contactNames = isOwnStory
+        ? new Map()
+        : await resolveContactNames(sessionId, [senderJid]);
+      /**
+       * Story sendiri selalu bernama akun ini; nama dari buku kontak tidak
+       * berlaku untuk identitas sendiri.
+       */
+      const senderName = isOwnStory
+        ? sessions.get(sessionId)?.name || incomingMessage.pushName || ""
+        : contactNames.get(senderJid) || incomingMessage.pushName || "";
       const media = isAlreadyStored
         ? undefined
         : isDownloadableMedia
@@ -929,7 +939,18 @@ const createCallHandler = (sessionId) => {
           : isOutgoingCall
             ? [callEvent.chatId]
             : [callEvent.callerPn, callEvent.from, callEvent.chatId]
-      ).filter(Boolean);
+      ).filter(
+        /**
+         * Identitas sesi sendiri (mis. `chatId` berupa LID kita) tidak boleh
+         * ikut dianggap lawan bicara. Bila ikut, LID kita didaftarkan sebagai
+         * alias nomor penelepon, dan story sendiri tampil dengan nama penelepon.
+         */
+        (candidateJid) =>
+          candidateJid &&
+          (callEvent.isGroup ||
+            isOutgoingCall ||
+            !isSessionIdentityJid(session, candidateJid)),
+      );
 
       const counterpartJid = counterpartCandidates[0] || rawConversationJid;
       const counterpartPhoneJid = counterpartCandidates.find((candidateJid) =>
@@ -1013,6 +1034,25 @@ const createCallHandler = (sessionId) => {
        * boleh menimpanya dengan data yang lebih miskin.
        */
       const storedCall = await findStoredCall(sessionId, callEvent.id);
+      const storedAnsweredAt = storedCall?.call?.answeredAt
+        ? new Date(storedCall.call.answeredAt)
+        : null;
+
+      /**
+       * Atribut mentah stanza `terminate` (dibuang Baileys) dapat membawa
+       * durasi final panggilan, termasuk panggilan masuk yang diangkat di
+       * ponsel utama.
+       */
+      const rawTerminate = rawCallStanzas.get(`${sessionId}:${callEvent.id}`);
+      const stanzaDurationSeconds =
+        callEvent.status === "terminate"
+          ? Number(
+              rawTerminate?.duration ||
+                rawTerminate?.audio_duration ||
+                rawTerminate?.video_duration ||
+                0,
+            )
+          : 0;
 
       if (storedCall?.call?.source === "call_log") {
         if (isTerminalEvent) {
@@ -1031,7 +1071,7 @@ const createCallHandler = (sessionId) => {
         acceptedAt:
           callEvent.status === "accept"
             ? callDate
-            : (previousCall?.acceptedAt ?? null),
+            : (previousCall?.acceptedAt ?? storedAnsweredAt ?? null),
         isVideo: callEvent.isVideo ?? previousCall?.isVideo ?? false,
       };
 
@@ -1044,21 +1084,33 @@ const createCallHandler = (sessionId) => {
        */
       const isIncomingCall =
         !callEvent.isGroup && !isSelfConversation && !isOutgoingCall;
-      const isAnsweredElsewhere = isAnsweredTerminate({
-        status: callEvent.status,
-        isIncoming: isIncomingCall,
-        isGroup: Boolean(callEvent.isGroup),
-        acceptedAt: callState.acceptedAt,
-        callDate,
-      });
+      const isAnsweredElsewhere =
+        stanzaDurationSeconds <= 0 &&
+        isAnsweredTerminate({
+          status: callEvent.status,
+          isIncoming: isIncomingCall,
+          isGroup: Boolean(callEvent.isGroup),
+          acceptedAt: callState.acceptedAt,
+          callDate,
+        });
       const storedStatus = isAnsweredElsewhere ? "accept" : callEvent.status;
 
+      /**
+       * Durasi diambil dari stanza bila tersedia. Bila tidak, dihitung dari
+       * waktu diangkat (event `accept` atau `terminate` "diangkat" sebelumnya)
+       * sampai `terminate` berikutnya.
+       */
       const durationSeconds =
-        callEvent.status === "terminate" &&
-        callState.acceptedAt &&
-        !isAnsweredElsewhere
-          ? Math.max(0, Math.round((callDate - callState.acceptedAt) / 1000))
-          : null;
+        stanzaDurationSeconds > 0
+          ? Math.round(stanzaDurationSeconds)
+          : callEvent.status === "terminate" &&
+              callState.acceptedAt &&
+              !isAnsweredElsewhere
+            ? Math.max(0, Math.round((callDate - callState.acceptedAt) / 1000))
+            : null;
+      const answeredAt = isAnsweredElsewhere
+        ? callDate.toISOString()
+        : (storedCall?.call?.answeredAt ?? null);
       let conversationName = "";
 
       if (callEvent.isGroup) {
@@ -1097,6 +1149,7 @@ const createCallHandler = (sessionId) => {
         isVideo: callState.isVideo,
         isGroup: Boolean(callEvent.isGroup),
         durationSeconds,
+        answeredAt,
         source: "event",
       };
       const chatMessage = {
@@ -1160,9 +1213,33 @@ const createCallHandler = (sessionId) => {
 
       if (isTerminalEvent) {
         activeCalls.delete(callKey);
+        rawCallStanzas.delete(callKey);
       }
     }
   };
+};
+
+/**
+ * Atribut mentah stanza panggilan per `sessionId:callId`. Baileys hanya
+ * meneruskan sebagian atribut ke event `call`; durasi dan alasan berakhir
+ * dibaca langsung dari node di sini.
+ */
+const rawCallStanzas = new Map();
+
+const captureRawCallStanza = (sessionId, node) => {
+  const [infoChild] = getAllBinaryNodeChildren(node) || [];
+  const callId = infoChild?.attrs?.["call-id"];
+
+  if (!callId || infoChild.tag !== "terminate") {
+    return;
+  }
+
+  rawCallStanzas.set(`${sessionId}:${callId}`, { ...infoChild.attrs });
+
+  logger.info(
+    { sessionId, callId, attrs: infoChild.attrs },
+    "Stanza terminate panggilan diterima",
+  );
 };
 
 /**
@@ -1276,9 +1353,14 @@ const createCallLogHandler = (sessionId) => {
           ? [callLogRecord.callCreatorJid, ...participantJids, ...indexJids]
           : [...participantJids, ...indexJids]
     ).filter(
+      /**
+       * Identitas sesi sendiri disaring untuk kedua arah. Pada panggilan masuk,
+       * peserta/index juga memuat LID kita; tanpa saringan ini LID tersebut
+       * terdaftar sebagai alias nomor penelepon.
+       */
       (candidateJid) =>
         candidateJid &&
-        (isGroup || isIncoming || !isSessionIdentityJid(session, candidateJid)),
+        (isGroup || !isSessionIdentityJid(session, candidateJid)),
     );
 
     const counterpartJid = counterpartCandidates[0];
@@ -1647,6 +1729,25 @@ const createConnectionUpdateHandler = (sessionId, ownerSocket) => {
 
       await detectDuplicateSessions(sessionId, session.phoneNumber);
 
+      /**
+       * Tegaskan status offline agar ponsel utama tetap menerima notifikasi.
+       */
+      await session.socket?.sendPresenceUpdate("unavailable").catch(() => {});
+
+      /**
+       * Bersihkan alias yang keliru memetakan identitas akun sendiri ke nomor
+       * lain (sisa bug panggilan masuk), yang membuat story sendiri bernama
+       * penelepon.
+       */
+      await removeJidAliases(
+        sessionId,
+        (session.identityJids || [])
+          .filter((identityJid) => identityJid.includes("@lid"))
+          .map(normalizeIdentityJid),
+      ).catch((error) =>
+        logger.warn({ err: error?.message, sessionId }, "Gagal membersihkan alias identitas sendiri"),
+      );
+
       await publishSessionUpdate(sessionId, getSessionStatus(sessionId));
     }
 
@@ -1844,6 +1945,11 @@ export const startSession = async (sessionId) => {
       },
       logger: socketLogger,
       printQRInTerminal: false,
+      /**
+       * Perangkat tertaut tidak boleh mengumumkan diri "online". Selama ada
+       * perangkat online, WhatsApp menahan notifikasi pesan di ponsel utama.
+       */
+      markOnlineOnConnect: false,
       syncFullHistory: true,
       shouldSyncHistoryMessage: () => true,
       getMessage: async () => undefined,
@@ -1895,6 +2001,7 @@ export const startSession = async (sessionId) => {
       "contacts.update",
       contactQueue(createContactHandler(sessionId)),
     );
+    socket.ws.on("CB:call", (node) => captureRawCallStanza(sessionId, node));
     socket.ev.on("call", callQueue(createCallHandler(sessionId)));
     socket.ev.on("messages.update", createMessageStatusHandler(sessionId));
     socket.ev.on(
@@ -2075,6 +2182,15 @@ export const sendTextMessage = async ({
 
   const sentMessage = await socket.sendMessage(recipientJid, { text: message });
   const sentAt = convertUnixToIso(sentMessage?.messageTimestamp);
+
+  if (simulateTyping) {
+    /**
+     * Akhiri indikator mengetik dan kembali offline, agar sesi tidak tetap
+     * "online" dan menahan notifikasi di ponsel utama.
+     */
+    await socket.sendPresenceUpdate("paused", recipientJid).catch(() => {});
+    await socket.sendPresenceUpdate("unavailable").catch(() => {});
+  }
 
   const chatMessage = {
     id: sentMessage?.key?.id,

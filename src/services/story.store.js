@@ -17,7 +17,7 @@ export const upsertStory = async (sessionId, story) => {
   });
 };
 
-export const listStories = async (sessionId) => {
+export const listStories = async (sessionId, { selfName = "" } = {}) => {
   const now = new Date();
 
   await prisma.whatsappStory.deleteMany({
@@ -46,11 +46,11 @@ export const listStories = async (sessionId) => {
     return {
       ...storyFields,
       /**
-       * Story milik sendiri tetap memakai nama yang tersimpan, karena nama
-       * akun sendiri tidak ada di buku kontak.
+       * Story milik sendiri memakai nama akun ini. Nama yang tersimpan bisa
+       * keliru (dulu sempat terisi nama penelepon karena alias LID yang salah).
        */
       senderName: story.fromMe
-        ? story.senderName || "Anda"
+        ? selfName || "Anda"
         : senderNameByJid.get(story.senderJid) ||
           story.senderName ||
           resolveFallbackDisplayName(story.senderJid),

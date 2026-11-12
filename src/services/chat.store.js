@@ -499,6 +499,22 @@ export const resolveStoredCanonicalJid = async (sessionId, jid) => {
   return alias?.canonicalJid || jid;
 };
 
+/**
+ * Menghapus alias untuk JID tertentu, mis. identitas akun sendiri yang
+ * keliru terpetakan ke nomor orang lain.
+ */
+export const removeJidAliases = async (sessionId, aliasJids) => {
+  if (!sessionId || !aliasJids?.length) {
+    return 0;
+  }
+
+  const { count } = await prisma.whatsappJidAlias.deleteMany({
+    where: { sessionId, aliasJid: { in: aliasJids } },
+  });
+
+  return count;
+};
+
 export const registerJidAlias = async (
   sessionId,
   aliasJid,
