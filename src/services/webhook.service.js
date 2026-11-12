@@ -1,4 +1,5 @@
 import { apiClient } from "../lib/apiClient.js";
+import { toPublicMedia } from "../lib/publicMedia.js";
 import { logger } from "../config/logger.js";
 import { env } from "../config/env.js";
 import {
@@ -54,7 +55,8 @@ export const forwardInboundMessage = async ({
     message,
     name,
     messageType,
-    media,
+    /** Kunci unduhan media tidak ikut keluar dari service ini. */
+    media: toPublicMedia(media),
     sentAt,
     receivedAt,
   };

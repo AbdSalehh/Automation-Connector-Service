@@ -6,6 +6,7 @@ import {
   listConversations,
 } from "../services/chat.store.js";
 import {
+  downloadDeferredMedia,
   fetchProfilePicture,
   getSessionStatus,
 } from "../services/session.manager.js";
@@ -149,4 +150,36 @@ export const handleGetConversationAvatar = async (request, response) => {
       : "Foto profil tidak tersedia",
     data: { avatarUrl },
   });
+};
+
+/**
+ * Mengunduh media penuh untuk pesan yang baru disimpan preview-nya, lalu
+ * mengembalikan media yang sudah memiliki URL storage.
+ */
+export const handleDownloadMessageMedia = async (request, response) => {
+  const sessionId = sanitizeSessionId(request.params.sessionId);
+  const messageId = String(request.params.messageId || "").trim();
+
+  if (!sessionId || !messageId || messageId.length > 200) {
+    return sendError(response, {
+      statusCode: 400,
+      message: "Session ID atau message ID tidak valid",
+    });
+  }
+
+  try {
+    const media = await downloadDeferredMedia(sessionId, messageId);
+
+    return sendSuccess(response, {
+      message: "Media berhasil diunduh",
+      data: media,
+    });
+  } catch (error) {
+    return sendError(response, {
+      statusCode: error?.statusCode || 502,
+      message: error?.statusCode
+        ? error.message
+        : "Media tidak dapat diunduh dari WhatsApp. Coba lagi atau buka di ponsel.",
+    });
+  }
 };

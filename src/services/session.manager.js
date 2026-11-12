@@ -39,6 +39,8 @@ import {
   messageExists,
   registerJidAlias,
   removeJidAliases,
+  findStoredMessage,
+  updateStoredMessageMedia,
   resolveStoredCanonicalJid,
   updateConversationName,
   upsertContactNames,
@@ -52,6 +54,7 @@ import { isChatExcluded } from "./excludedChat.store.js";
 import { createCallLogTappedLogger } from "../lib/callLogTap.js";
 import { createSerialQueue } from "../lib/serialQueue.js";
 import { isAnsweredTerminate } from "../lib/callState.js";
+import { toPublicMedia } from "../lib/publicMedia.js";
 
 /**
  * Menyimpan seluruh sesi WhatsApp aktif dalam memori.
@@ -331,16 +334,76 @@ const extractSharedMessageData = (messageContent, messageType) => {
  * sehingga RAM dan bandwidth AWS tetap hemat. Mengembalikan metadata media
  * (termasuk URL HTTPS) atau null bila dilewati/gagal.
  */
+/** Jenis media yang hanya disimpan preview-nya sampai pengguna mengunduh. */
+const DEFERRED_MEDIA_TYPES = new Set(["image", "video", "document"]);
+const MEDIA_CONTENT_KEYS = ["imageMessage", "videoMessage", "ptvMessage", "documentMessage"];
+const MAX_PREVIEW_BYTES = 64 * 1024;
+
+const toBase64 = (value) => (value ? Buffer.from(value).toString("base64") : null);
+
+/**
+ * Media hemat penyimpanan: hanya thumbnail bawaan WhatsApp (`jpegThumbnail`,
+ * beberapa KB) yang disimpan sebagai preview, ditambah data unduhan di
+ * `_source` (khusus server). Berkas penuh baru diunduh dan diunggah ke
+ * storage saat pengguna menekan tombol unduh di chat.
+ */
+const buildDeferredMedia = (incomingMessage, messageContent, mediaInfo) => {
+  const contentKey = MEDIA_CONTENT_KEYS.find((key) => messageContent?.[key]);
+  const content = contentKey ? messageContent[contentKey] : null;
+
+  if (!content?.mediaKey || !(content.directPath || content.url)) {
+    return null;
+  }
+
+  const thumbnail = content.jpegThumbnail;
+  const previewUrl =
+    thumbnail?.length && thumbnail.length <= MAX_PREVIEW_BYTES
+      ? `data:image/jpeg;base64,${toBase64(thumbnail)}`
+      : null;
+
+  return {
+    url: "",
+    previewUrl,
+    mimetype: mediaInfo.mimetype,
+    fileName: mediaInfo.fileName,
+    fileLength: mediaInfo.fileLength,
+    width: Number(content.width) || null,
+    height: Number(content.height) || null,
+    isVideoNote: mediaInfo.isVideoNote,
+    deferred: true,
+    _source: {
+      contentKey,
+      url: content.url || null,
+      directPath: content.directPath || null,
+      mediaKey: toBase64(content.mediaKey),
+      fileEncSha256: toBase64(content.fileEncSha256),
+      fileSha256: toBase64(content.fileSha256),
+      remoteJid: incomingMessage.key.remoteJid,
+      participant: incomingMessage.key.participant || null,
+      fromMe: Boolean(incomingMessage.key.fromMe),
+    },
+  };
+};
+
 const downloadAndUploadMedia = async (
   incomingMessage,
   messageContent,
   messageType,
   sessionId,
+  { defer = false } = {},
 ) => {
   const mediaInfo = extractMediaInfo(messageContent, messageType);
 
   if (!mediaInfo) {
     return null;
+  }
+
+  if (defer && DEFERRED_MEDIA_TYPES.has(messageType) && mediaInfo.isDownloadable) {
+    const deferredMedia = buildDeferredMedia(incomingMessage, messageContent, mediaInfo);
+
+    if (deferredMedia) {
+      return deferredMedia;
+    }
   }
 
   /**
@@ -815,6 +878,7 @@ const createIncomingMessageHandler = (sessionId) => {
               messageContent,
               messageType,
               sessionId,
+              { defer: true },
             )
           : sharedMessageData;
 
@@ -1084,15 +1148,24 @@ const createCallHandler = (sessionId) => {
        */
       const isIncomingCall =
         !callEvent.isGroup && !isSelfConversation && !isOutgoingCall;
+      /**
+       * `reason: accepted_elsewhere` pada stanza terminate adalah penanda
+       * resmi bahwa panggilan diangkat di perangkat lain (ponsel utama).
+       * Setelah itu WhatsApp tidak mengirim kabar apa pun ke perangkat tertaut
+       * saat panggilan berakhir; durasinya hanya datang lewat riwayat app-state.
+       */
+      const isAcceptedElsewhereStanza =
+        rawTerminate?.reason === "accepted_elsewhere";
       const isAnsweredElsewhere =
         stanzaDurationSeconds <= 0 &&
-        isAnsweredTerminate({
+        (isAcceptedElsewhereStanza ||
+          isAnsweredTerminate({
           status: callEvent.status,
           isIncoming: isIncomingCall,
           isGroup: Boolean(callEvent.isGroup),
           acceptedAt: callState.acceptedAt,
           callDate,
-        });
+        }));
       const storedStatus = isAnsweredElsewhere ? "accept" : callEvent.status;
 
       /**
@@ -1150,6 +1223,8 @@ const createCallHandler = (sessionId) => {
         isGroup: Boolean(callEvent.isGroup),
         durationSeconds,
         answeredAt,
+        answeredElsewhere:
+          isAnsweredElsewhere || Boolean(storedCall?.call?.answeredElsewhere),
         source: "event",
       };
       const chatMessage = {
@@ -1170,6 +1245,10 @@ const createCallHandler = (sessionId) => {
 
       await addChatMessage(sessionId, conversationJid, chatMessage);
       await publishChatUpdate(sessionId, chatMessage);
+
+      if (isAnsweredElsewhere) {
+        trackAnsweredElsewhereCall(sessionId, callEvent.id);
+      }
 
       if (!callEvent.isGroup && callerSessionEntry) {
         const [callerSessionId, callerSession] = callerSessionEntry;
@@ -1217,6 +1296,62 @@ const createCallHandler = (sessionId) => {
       }
     }
   };
+};
+
+/**
+ * Panggilan yang diangkat di perangkat lain dan masih menunggu durasi final.
+ * Selama ada, app-state disinkronkan berkala agar riwayat panggilan dari
+ * ponsel (yang membawa durasi) segera masuk lewat `callLogAction`.
+ */
+const pendingCallLogs = new Map();
+const CALL_LOG_RESYNC_INTERVAL_MS = 45 * 1000;
+const CALL_LOG_RESYNC_MAX_MS = 2 * 60 * 60 * 1000;
+const CALL_LOG_COLLECTIONS = ["regular_low", "regular", "regular_high"];
+
+const trackAnsweredElsewhereCall = (sessionId, callId) => {
+  const pending = pendingCallLogs.get(sessionId) ?? {
+    callIds: new Map(),
+    timer: null,
+  };
+
+  pending.callIds.set(callId, Date.now());
+  pendingCallLogs.set(sessionId, pending);
+
+  if (pending.timer) {
+    return;
+  }
+
+  pending.timer = setInterval(async () => {
+    const session = sessions.get(sessionId);
+
+    for (const [pendingCallId, startedAt] of pending.callIds) {
+      const storedCall = await findStoredCall(sessionId, pendingCallId).catch(
+        () => null,
+      );
+      const isResolved =
+        storedCall?.call?.source === "call_log" ||
+        storedCall?.call?.durationSeconds > 0;
+
+      if (isResolved || Date.now() - startedAt > CALL_LOG_RESYNC_MAX_MS) {
+        pending.callIds.delete(pendingCallId);
+      }
+    }
+
+    if (pending.callIds.size === 0 || session?.status !== "open") {
+      clearInterval(pending.timer);
+      pendingCallLogs.delete(sessionId);
+      return;
+    }
+
+    try {
+      await session.socket.resyncAppState(CALL_LOG_COLLECTIONS, false);
+    } catch (error) {
+      logger.warn(
+        { err: error?.message, sessionId },
+        "Gagal sinkron app-state untuk riwayat panggilan",
+      );
+    }
+  }, CALL_LOG_RESYNC_INTERVAL_MS);
 };
 
 /**
@@ -2312,5 +2447,117 @@ export const restoreSessions = async () => {
     } catch (error) {
       logger.error({ err: error?.message, sessionId }, "Gagal memulihkan sesi");
     }
+  }
+};
+
+/** Unduhan media penuh yang sedang berjalan, agar klik ganda tidak mengunduh dua kali. */
+const mediaDownloadsInFlight = new Map();
+
+/**
+ * Mengunduh media penuh untuk pesan yang sebelumnya hanya disimpan preview-nya,
+ * mengunggahnya ke storage, lalu memperbarui pesan. Mengembalikan media publik.
+ */
+export const downloadDeferredMedia = async (sessionId, whatsappId) => {
+  const inflightKey = `${sessionId}:${whatsappId}`;
+
+  if (mediaDownloadsInFlight.has(inflightKey)) {
+    return mediaDownloadsInFlight.get(inflightKey);
+  }
+
+  const task = (async () => {
+    const stored = await findStoredMessage(sessionId, whatsappId);
+
+    if (!stored) {
+      const notFound = new Error("Pesan tidak ditemukan");
+      notFound.statusCode = 404;
+      throw notFound;
+    }
+
+    const media = stored.media;
+
+    if (!media?.deferred || !media._source) {
+      return toPublicMedia(media);
+    }
+
+    const session = sessions.get(sessionId);
+
+    if (!session?.socket || session.status !== "open") {
+      const notReady = new Error("Sesi WhatsApp tidak terhubung");
+      notReady.statusCode = 409;
+      throw notReady;
+    }
+
+    const source = media._source;
+    const fromBase64 = (value) => (value ? Buffer.from(value, "base64") : undefined);
+    const waMessage = {
+      key: {
+        id: whatsappId,
+        remoteJid: source.remoteJid,
+        fromMe: source.fromMe,
+        ...(source.participant ? { participant: source.participant } : {}),
+      },
+      message: {
+        [source.contentKey]: {
+          url: source.url || undefined,
+          directPath: source.directPath || undefined,
+          mediaKey: fromBase64(source.mediaKey),
+          fileEncSha256: fromBase64(source.fileEncSha256),
+          fileSha256: fromBase64(source.fileSha256),
+          mimetype: media.mimetype,
+          fileLength: media.fileLength,
+        },
+      },
+    };
+
+    const buffer = await downloadMediaMessage(
+      waMessage,
+      "buffer",
+      {},
+      { logger, reuploadRequest: session.socket.updateMediaMessage },
+    );
+
+    if (buffer.length > env.mediaMaxBytes) {
+      const tooLarge = new Error("Ukuran media melebihi batas");
+      tooLarge.statusCode = 413;
+      throw tooLarge;
+    }
+
+    const uploadedMedia = await uploadInboundMedia(buffer, {
+      mimetype: media.mimetype,
+      fileName: media.fileName,
+      messageType: stored.messageType,
+      sessionId,
+    });
+
+    if (!uploadedMedia) {
+      const uploadFailed = new Error("Gagal menyimpan media ke storage");
+      uploadFailed.statusCode = 502;
+      throw uploadFailed;
+    }
+
+    const fullMedia = {
+      ...uploadedMedia,
+      previewUrl: media.previewUrl || null,
+      width: media.width ?? null,
+      height: media.height ?? null,
+      ...(media.isVideoNote ? { isVideoNote: true } : {}),
+    };
+
+    await updateStoredMessageMedia(sessionId, whatsappId, fullMedia);
+
+    logger.info(
+      { sessionId, whatsappId, bytes: buffer.length },
+      "Media penuh diunduh atas permintaan pengguna",
+    );
+
+    return fullMedia;
+  })();
+
+  mediaDownloadsInFlight.set(inflightKey, task);
+
+  try {
+    return await task;
+  } finally {
+    mediaDownloadsInFlight.delete(inflightKey);
   }
 };

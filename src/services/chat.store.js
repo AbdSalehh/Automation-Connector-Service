@@ -5,6 +5,7 @@ import { extractNumberFromJid } from "../lib/phoneNumber.js";
 import { getExcludedJidSet } from "./excludedChat.store.js";
 import { extractCloudName, getActiveCloudName } from "./media.service.js";
 import { normalizeCallForDisplay } from "../lib/callState.js";
+import { toPublicMedia } from "../lib/publicMedia.js";
 
 /**
  * Menandai media yang diunggah ke akun Cloudinary LAIN dari yang aktif
@@ -16,7 +17,9 @@ import { normalizeCallForDisplay } from "../lib/callState.js";
  * Nama cloud dibaca dari field `cloudName` bila ada, atau diurai dari URL agar
  * baris lama (yang belum menyimpan field itu) tetap ikut terdeteksi.
  */
-const decorateMedia = (media) => {
+const decorateMedia = (rawMedia) => {
+  const media = toPublicMedia(rawMedia);
+
   if (!media || typeof media !== "object" || !media.url) {
     return media ?? null;
   }
@@ -779,4 +782,30 @@ export const clearSessionChatCache = async (sessionId) => {
   });
 
   return result.count > 0;
+};
+
+/** Membaca satu pesan tersimpan beserta media mentahnya (termasuk `_source`). */
+export const findStoredMessage = async (sessionId, whatsappId) => {
+  if (!sessionId || !whatsappId) {
+    return null;
+  }
+
+  return prisma.whatsappMessage.findUnique({
+    where: { sessionId_whatsappId: { sessionId, whatsappId } },
+    select: {
+      whatsappId: true,
+      jid: true,
+      messageType: true,
+      media: true,
+      fromMe: true,
+    },
+  });
+};
+
+/** Mengganti media satu pesan (mis. setelah media penuh diunduh). */
+export const updateStoredMessageMedia = async (sessionId, whatsappId, media) => {
+  await prisma.whatsappMessage.update({
+    where: { sessionId_whatsappId: { sessionId, whatsappId } },
+    data: { media },
+  });
 };

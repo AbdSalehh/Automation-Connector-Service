@@ -4,6 +4,7 @@ import { apiKeyAuth } from "../middlewares/apiKeyAuth.js";
 import { ownerAuth, requireOwnedSession } from "../middlewares/ownerAuth.js";
 import {
   handleClearConversationCache,
+  handleDownloadMessageMedia,
   handleGetConversationAvatar,
   handleListConversationMessages,
   handleListConversations,
@@ -50,6 +51,13 @@ chatRouter.delete(
   ownerAuth,
   requireOwnedSession,
   handleClearConversationCache,
+);
+chatRouter.post(
+  "/sessions/:sessionId/messages/:messageId/media",
+  apiKeyAuth,
+  ownerAuth,
+  requireOwnedSession,
+  handleDownloadMessageMedia,
 );
 chatRouter.get(
   "/sessions/:sessionId/excluded-chats",

@@ -2,6 +2,7 @@ import Ably from "ably";
 
 import { env } from "../config/env.js";
 import { logger } from "../config/logger.js";
+import { toPublicMedia } from "../lib/publicMedia.js";
 
 /**
  * Nama event yang dipublikasikan saat ada balasan WhatsApp masuk.
@@ -94,7 +95,13 @@ export const publishChatUpdate = async (sessionId, payload) => {
   try {
     const channel = client.channels.get(`session:${sessionId}`);
 
-    await channel.publish(CHAT_UPDATE_EVENT, payload);
+    /** Kunci unduhan media (`_source`) tidak boleh ikut ke klien realtime. */
+    const publicPayload =
+      payload?.media && typeof payload.media === "object" && "_source" in payload.media
+        ? { ...payload, media: toPublicMedia(payload.media) }
+        : payload;
+
+    await channel.publish(CHAT_UPDATE_EVENT, publicPayload);
   } catch (error) {
     logger.error(
       { err: error?.message, sessionId },

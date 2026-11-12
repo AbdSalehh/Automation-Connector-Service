@@ -66,6 +66,15 @@ export const normalizeCallForDisplay = (call, sentAt) => {
     return { ...call, status: "terminate" };
   }
 
+  /**
+   * Diangkat di ponsel utama: perangkat tertaut tidak pernah diberi tahu
+   * kapan panggilan berakhir, jadi jangan tampil "berlangsung". Durasi akan
+   * terisi begitu riwayat panggilan dari ponsel tersinkron.
+   */
+  if (call.answeredElsewhere) {
+    return { ...call, status: "answered_elsewhere" };
+  }
+
   const ageMs = Date.now() - new Date(sentAt).getTime();
 
   return ageMs > ONGOING_CALL_MAX_AGE_MS
