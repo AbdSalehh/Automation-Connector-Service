@@ -1891,6 +1891,27 @@ const createConnectionUpdateHandler = (sessionId, ownerSocket) => {
       session.qrDataUrl = null;
 
       const statusCode = lastDisconnect?.error?.output?.statusCode;
+
+      /**
+       * QR habis tanpa pernah di-scan: jangan reconnect di latar belakang.
+       * Tanpa ini sesi yang ditinggalkan terus membuat QR baru selamanya.
+       * Pairing dimulai lagi saat pengguna membuka dialog QR
+       * (`resumePairingIfIdle`).
+       */
+      if (
+        statusCode === DisconnectReason.timedOut &&
+        !ownerSocket.authState?.creds?.me?.id
+      ) {
+        clearReconnectState(sessionId);
+        session.pairingIdle = true;
+
+        logger.info({ sessionId }, "QR kedaluwarsa tanpa di-scan, pairing dihentikan");
+
+        await publishSessionUpdate(sessionId, getSessionStatus(sessionId));
+
+        return;
+      }
+
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
       logger.warn(
@@ -2152,6 +2173,49 @@ export const startSession = async (sessionId) => {
   } finally {
     startingSessions.delete(sessionId);
   }
+};
+
+/**
+ * Apakah sesi pernah ditautkan ke ponsel. Membaca kredensial socket aktif,
+ * atau file `creds.json` bila sesi belum dimuat ke memori.
+ */
+export const isSessionPaired = (sessionId) => {
+  const socketCreds = sessions.get(sessionId)?.socket?.authState?.creds;
+
+  if (socketCreds) {
+    return Boolean(socketCreds.me?.id);
+  }
+
+  try {
+    const credsPath = path.join(getSessionAuthFolder(sessionId), "creds.json");
+
+    if (!fs.existsSync(credsPath)) {
+      return false;
+    }
+
+    return Boolean(JSON.parse(fs.readFileSync(credsPath, "utf8"))?.me?.id);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Memulai ulang pairing untuk sesi yang QR-nya sempat kedaluwarsa, dipanggil
+ * saat pengguna kembali membuka dialog QR. Tidak melakukan apa-apa bila sesi
+ * sedang berjalan atau sedang menunggu reconnect.
+ */
+export const resumePairingIfIdle = async (sessionId) => {
+  const session = sessions.get(sessionId);
+
+  if (!session?.pairingIdle) {
+    return;
+  }
+
+  session.pairingIdle = false;
+  session.status = "connecting";
+  session.qrDataUrl = null;
+
+  await startSession(sessionId);
 };
 
 /**
@@ -2440,6 +2504,14 @@ export const restoreSessions = async () => {
   }
 
   for (const sessionId of sessionIds) {
+    /**
+     * Sesi yang belum pernah di-scan tidak dipulihkan: pairing dimulai saat
+     * pengguna membuka dialog QR, bukan membuat QR di latar belakang.
+     */
+    if (!isSessionPaired(sessionId)) {
+      continue;
+    }
+
     logger.info({ sessionId }, "Memulihkan sesi tersimpan");
 
     try {

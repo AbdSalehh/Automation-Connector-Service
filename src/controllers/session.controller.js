@@ -7,6 +7,8 @@ import {
   deleteSession,
   confirmDuplicateSession,
   cancelDuplicateSession,
+  isSessionPaired,
+  resumePairingIfIdle,
 } from "../services/session.manager.js";
 import {
   createOwnedSession,
@@ -16,18 +18,37 @@ import {
 } from "../services/session-ownership.store.js";
 import { sanitizeSessionId } from "../lib/sessionId.js";
 
+const UNPAIRED_SESSION_STATUS = Object.freeze({
+  status: "close",
+  isReady: false,
+  user: null,
+});
+
+/**
+ * Pastikan sesi berjalan: nyalakan bila belum dimuat, atau lanjutkan pairing
+ * bila QR sebelumnya kedaluwarsa tanpa di-scan.
+ */
+const ensurePairingSession = async (sessionId) => {
+  if (!getSessionStatus(sessionId)) {
+    await startSession(sessionId);
+    return;
+  }
+
+  await resumePairingIfIdle(sessionId);
+};
+
 const buildSessionSummaries = async (sessionOwnerships, includeOwnerId) => {
   const sessions = await Promise.all(
     sessionOwnerships.map(async ({ ownerId, sessionId }) => {
-      if (!getSessionStatus(sessionId)) {
+      /**
+       * Sesi yang belum di-scan tidak dinyalakan hanya karena daftar dibuka;
+       * cukup laporkan sebagai belum tertaut.
+       */
+      if (!getSessionStatus(sessionId) && isSessionPaired(sessionId)) {
         await startSession(sessionId);
       }
 
-      const session = getSessionStatus(sessionId);
-
-      if (!session) {
-        return null;
-      }
+      const session = getSessionStatus(sessionId) ?? UNPAIRED_SESSION_STATUS;
 
       return {
         ...(includeOwnerId ? { ownerId } : {}),
@@ -45,10 +66,21 @@ const buildSessionSummaries = async (sessionOwnerships, includeOwnerId) => {
 };
 
 export const handleCreateSession = async (request, response) => {
-  const sessionId = crypto.randomUUID();
+  /**
+   * Pakai ulang sesi milik owner yang belum pernah di-scan agar klik "Link
+   * WhatsApp" berulang tidak menumpuk sesi yatim yang terus membuat QR.
+   */
+  const ownedSessionIds = await listOwnedSessionIds(request.ownerId);
+  const reusableSessionId = ownedSessionIds.find(
+    (ownedSessionId) => !isSessionPaired(ownedSessionId),
+  );
+  const sessionId = reusableSessionId ?? crypto.randomUUID();
 
-  await createOwnedSession(request.ownerId, sessionId);
-  await startSession(sessionId);
+  if (!reusableSessionId) {
+    await createOwnedSession(request.ownerId, sessionId);
+  }
+
+  await ensurePairingSession(sessionId);
 
   return sendSuccess(response, {
     statusCode: 201,
@@ -70,12 +102,9 @@ export const handleGetSessionStatus = async (request, response) => {
     });
   }
 
-  let session = getSessionStatus(sessionId);
+  await ensurePairingSession(sessionId);
 
-  if (!session) {
-    await startSession(sessionId);
-    session = getSessionStatus(sessionId);
-  }
+  const session = getSessionStatus(sessionId);
 
   return sendSuccess(response, {
     statusCode: 200,
