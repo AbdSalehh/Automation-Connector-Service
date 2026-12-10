@@ -932,11 +932,18 @@ const createIncomingMessageHandler = (sessionId) => {
   };
 
   return async ({ messages, type }) => {
-    if (type !== "notify") {
-      return;
-    }
+    /**
+     * Selain `notify` (realtime), story yang sudah ada sebelum perangkat
+     * ditautkan datang lewat history sync / upsert `append`. Untuk jalur itu
+     * hanya story yang masih aktif (< 24 jam) yang diproses; pesan chat
+     * lama tetap diabaikan seperti sebelumnya.
+     */
+    const candidateMessages =
+      type === "notify"
+        ? messages
+        : (messages || []).filter(isActiveStoryMessage);
 
-    for (const incomingMessage of messages) {
+    for (const incomingMessage of candidateMessages) {
       try {
         await processIncomingMessage(incomingMessage);
       } catch (error) {
@@ -951,6 +958,24 @@ const createIncomingMessageHandler = (sessionId) => {
       }
     }
   };
+};
+
+const STORY_LIFETIME_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Story (status@broadcast) yang belum kedaluwarsa. Dipakai menyaring pesan
+ * dari history sync agar hanya story aktif yang disimpan.
+ */
+const isActiveStoryMessage = (message) => {
+  if (message?.key?.remoteJid !== "status@broadcast" || !message.message) {
+    return false;
+  }
+
+  const sentAtMs = new Date(convertUnixToIso(message.messageTimestamp)).getTime();
+
+  return (
+    Number.isFinite(sentAtMs) && Date.now() - sentAtMs < STORY_LIFETIME_MS
+  );
 };
 
 const createCallHandler = (sessionId) => {
@@ -2145,9 +2170,18 @@ export const startSession = async (sessionId) => {
       "connection.update",
       connectionQueue(createConnectionUpdateHandler(sessionId, socket)),
     );
+    const incomingMessageHandler = createIncomingMessageHandler(sessionId);
+
+    socket.ev.on("messages.upsert", messageQueue(incomingMessageHandler));
+    /**
+     * History sync saat perangkat baru ditautkan membawa story kontak yang
+     * dibuat sebelum penautan; hanya story aktif yang diambil darinya.
+     */
     socket.ev.on(
-      "messages.upsert",
-      messageQueue(createIncomingMessageHandler(sessionId)),
+      "messaging-history.set",
+      messageQueue(({ messages }) =>
+        incomingMessageHandler({ messages, type: "append" }),
+      ),
     );
     socket.ev.on(
       "contacts.upsert",
